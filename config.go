@@ -203,12 +203,26 @@ func (c Config) ValidatedTolerance() (time.Duration, error) {
 	return tol, nil
 }
 
-// EffectiveDedupTTL returns the cache deduplication TTL for webhook deliveries.
+// EffectiveDedupTTL returns the cache deduplication TTL for webhook deliveries,
+// clamped to at least 2*tolerance+1s so replay protection covers the entire timestamp skew window.
 func (c Config) EffectiveDedupTTL() time.Duration {
-	if c.WebhookDedupTTL <= 0 {
-		return DefaultWebhookDedupTTL
+	ttl := c.WebhookDedupTTL
+	if ttl <= 0 {
+		ttl = DefaultWebhookDedupTTL
 	}
-	return c.WebhookDedupTTL
+	tol := c.WebhookTolerance
+	if tol <= 0 {
+		tol = DefaultWebhookTolerance
+	} else if tol < MinWebhookTolerance {
+		tol = MinWebhookTolerance
+	} else if tol > MaxWebhookTolerance {
+		tol = MaxWebhookTolerance
+	}
+	minTTL := 2*tol + time.Second
+	if ttl < minTTL {
+		return minTTL
+	}
+	return ttl
 }
 
 // NormalizedWebhookPath validates and normalizes WebhookPath (default "/webhooks/resend").

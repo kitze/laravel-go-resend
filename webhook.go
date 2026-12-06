@@ -40,7 +40,10 @@ var (
 	ErrWebhookInvalidSignature = &WebhookError{Code: "invalid_signature", Message: "Webhook signature verification failed.", Status: http.StatusUnauthorized}
 	ErrWebhookInvalidPayload   = &WebhookError{Code: "invalid_payload", Message: "Webhook body is not valid JSON.", Status: http.StatusBadRequest}
 	ErrWebhookInvalidEventData = &WebhookError{Code: "invalid_event_data", Message: "Webhook payload is missing required fields for this event type.", Status: http.StatusUnprocessableEntity}
+	ErrWebhookInProgress       = &WebhookError{Code: "webhook_in_progress", Message: "Webhook delivery is currently being processed.", Status: http.StatusServiceUnavailable}
 )
+
+const webhookInFlightLockTTL = 60 * time.Second
 
 // VerifiedWebhook holds the verified Standard Webhooks / Svix delivery metadata.
 type VerifiedWebhook struct {
@@ -404,12 +407,42 @@ func WebhookHandler(cfg Config, onEvent func(ctx context.Context, ev *ParsedWebh
 			return web.Fail(err)
 		}
 
-		dedupKey := "resend:webhook:" + verified.ID
-		claimed, err := cache.Add(r, dedupKey, true, cfg.EffectiveDedupTTL())
+		doneKey := "resend:webhook:" + verified.ID
+		if done, ok, err := cache.Get[bool](r, doneKey); err != nil {
+			return web.Fail(err)
+		} else if ok && done {
+			return web.JSON(map[string]any{
+				"received":  true,
+				"duplicate": true,
+			})
+		}
+
+		lockKey := "resend:webhook:lock:" + verified.ID
+		lock := cache.Lock(lockKey, webhookInFlightLockTTL)
+		acquired, err := lock.Acquire(r)
 		if err != nil {
 			return web.Fail(err)
 		}
-		if !claimed {
+		if !acquired {
+			// Re-check completion marker in case the in-flight worker just finished.
+			if done, ok, err := cache.Get[bool](r, doneKey); err == nil && ok && done {
+				return web.JSON(map[string]any{
+					"received":  true,
+					"duplicate": true,
+				})
+			}
+			return web.Fail(ErrWebhookInProgress)
+		}
+		defer func() {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(r), 5*time.Second)
+			defer cancel()
+			_, _ = lock.Release(cleanupCtx)
+		}()
+
+		// Double-check completion marker after acquiring the lock.
+		if done, ok, err := cache.Get[bool](r, doneKey); err != nil {
+			return web.Fail(err)
+		} else if ok && done {
 			return web.JSON(map[string]any{
 				"received":  true,
 				"duplicate": true,
@@ -434,8 +467,13 @@ func WebhookHandler(cfg Config, onEvent func(ctx context.Context, ev *ParsedWebh
 		}()
 
 		if dispatchErr != nil {
-			_ = cache.Forget(r, dedupKey)
 			return web.Fail(dispatchErr)
+		}
+
+		saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(r), 5*time.Second)
+		defer cancelSave()
+		if err := cache.Put(saveCtx, doneKey, true, cfg.EffectiveDedupTTL()); err != nil {
+			return web.Fail(err)
 		}
 
 		return web.JSON(map[string]any{"received": true})

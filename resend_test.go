@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -434,5 +435,197 @@ func TestClientRESTMethodsAndLaravelTransport(t *testing.T) {
 
 	if _, err := client.GetEmail(ctx, "../secret"); !errors.Is(err, resend.ErrInvalidRequest) {
 		t.Fatalf("expected ErrInvalidRequest for path traversal, got %v", err)
+	}
+}
+
+func TestWebhookInFlight503CanceledCleanupDedupFloorAndLateOnWebhookEvent(t *testing.T) {
+	t.Parallel()
+
+	// 1. Dedup TTL floor must cover at least 2*tolerance+1s.
+	cfg := resend.DefaultConfig("re_test")
+	cfg.WebhookTolerance = 300 * time.Second
+	cfg.WebhookDedupTTL = 5 * time.Second
+	if got := cfg.EffectiveDedupTTL(); got < 601*time.Second {
+		t.Fatalf("EffectiveDedupTTL() = %s, want >= 601s", got)
+	}
+
+	secret := sampleSecret()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var callbackHits atomic.Int32
+	var cancelFirst atomic.Bool
+	cancelFirst.Store(true)
+
+	pkg := resend.New()
+	env := config.NewEnv(map[string]string{
+		"APP_ENV":                 string(config.Testing),
+		"APP_KEY":                 "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+		"APP_URL":                 "http://localhost",
+		"CACHE_STORE":             "memory",
+		"SESSION_DRIVER":          "memory",
+		"RESEND_API_KEY":          "re_test_123",
+		"RESEND_WEBHOOKS_ENABLED": "true",
+		"RESEND_WEBHOOK_SECRET":   secret,
+	})
+	app, err := laravel.New(laravel.Options{
+		Config:   config.FromEnv(env),
+		Env:      env,
+		Packages: []laravel.Package{pkg},
+	})
+	if err != nil {
+		t.Fatalf("laravel.New: %v", err)
+	}
+	t.Cleanup(func() { _ = app.Close() })
+
+	// Register OnWebhookEvent AFTER Register/laravel.New to verify late registration works.
+	pkg.OnWebhookEvent(func(ctx context.Context, ev *resend.ParsedWebhookEvent) error {
+		if ev.WebhookID == "wh_inflight_1" && cancelFirst.CompareAndSwap(true, false) {
+			close(started)
+			<-release
+			return ctx.Err()
+		}
+		callbackHits.Add(1)
+		return nil
+	})
+
+	makeReq := func(ctx context.Context, id string, payload []byte) *http.Request {
+		now := time.Now().UTC()
+		sig, err := resend.SignWebhook(secret, id, now, payload)
+		if err != nil {
+			t.Fatalf("SignWebhook: %v", err)
+		}
+		r := httptest.NewRequest(http.MethodPost, "http://localhost/webhooks/resend", bytes.NewReader(payload)).WithContext(ctx)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("svix-id", id)
+		r.Header.Set("svix-timestamp", strconv.FormatInt(now.Unix(), 10))
+		r.Header.Set("svix-signature", sig)
+		return r
+	}
+
+	payload := []byte(`{"type":"email.delivered","data":{"email_id":"em_if_1","to":["a@example.com"]}}`)
+
+	// Start request A with a cancelable context.
+	ctxA, cancelA := context.WithCancel(context.Background())
+	recA := httptest.NewRecorder()
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		app.ServeHTTP(recA, makeReq(ctxA, "wh_inflight_1", payload))
+	}()
+
+	<-started
+
+	// Concurrent delivery B while A is in-flight must get retryable 503 (NOT 200 duplicate).
+	recB := httptest.NewRecorder()
+	app.ServeHTTP(recB, makeReq(context.Background(), "wh_inflight_1", payload))
+	if recB.Code != http.StatusServiceUnavailable {
+		t.Fatalf("concurrent in-flight webhook status = %d, want 503 (body=%s)", recB.Code, recB.Body.String())
+	}
+
+	// Cancel request A so its context is canceled during cleanup, then release it.
+	cancelA()
+	close(release)
+	<-doneA
+
+	// Subsequent retry C must succeed (200, not duplicate) and invoke late-registered OnWebhookEvent.
+	recC := httptest.NewRecorder()
+	app.ServeHTTP(recC, makeReq(context.Background(), "wh_inflight_1", payload))
+	if recC.Code != http.StatusOK || strings.Contains(recC.Body.String(), `"duplicate":true`) {
+		t.Fatalf("retry after canceled in-flight delivery failed: code=%d body=%s", recC.Code, recC.Body.String())
+	}
+	if callbackHits.Load() != 1 {
+		t.Fatalf("expected late OnWebhookEvent callback to run once, got %d", callbackHits.Load())
+	}
+}
+
+func TestClientMailkitValidationRedirectsAndTimeoutBounds(t *testing.T) {
+	t.Parallel()
+
+	var redirectHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirected" {
+			redirectHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		switch r.Header.Get("Idempotency-Key") {
+		case "redir":
+			w.Header().Set("Location", "/redirected")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		case "stall":
+			select {
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "em_ok"})
+	}))
+	t.Cleanup(srv.Close)
+
+	callerHC := &http.Client{}
+	cfg := resend.DefaultConfig("re_test_123")
+	cfg.APIBaseURL = srv.URL
+	cfg.AllowInsecureAPIURL = true
+	cfg.Timeout = time.Second
+	cfg.HTTPClient = callerHC
+	client := resend.NewClient(cfg)
+	if callerHC.CheckRedirect != nil {
+		t.Fatal("NewClient must not mutate caller-supplied http.Client")
+	}
+
+	// 1. mailkit Client.Send rejects CRLF Subject and non-HTTPS attachment Path.
+	if _, err := client.Send(context.Background(), mailkit.Message{
+		From:    mailkit.Addr("from@example.com"),
+		To:      []mailkit.Address{mailkit.Addr("to@example.com")},
+		Subject: "Bad\r\nBcc: evil@attacker.example",
+		Text:    "Body",
+	}); !errors.Is(err, mailkit.ErrInvalidMessage) {
+		t.Fatalf("Client.Send CRLF subject err=%v, want mailkit.ErrInvalidMessage", err)
+	}
+	if _, err := client.Send(context.Background(), mailkit.Message{
+		From:    mailkit.Addr("from@example.com"),
+		To:      []mailkit.Address{mailkit.Addr("to@example.com")},
+		Subject: "SSRF Path",
+		Text:    "Body",
+		Attachments: []mailkit.Attachment{
+			{Filename: "meta.txt", Path: "http://169.254.169.254/latest/meta-data"},
+		},
+	}); !errors.Is(err, resend.ErrInvalidRequest) {
+		t.Fatalf("Client.Send non-HTTPS attachment path err=%v, want ErrInvalidRequest", err)
+	}
+
+	// 2. Custom HTTPClient still refuses 307 redirects.
+	if _, err := client.SendEmail(context.Background(), resend.SendEmailRequest{
+		From:           "from@example.com",
+		To:             []string{"to@example.com"},
+		Subject:        "Redir",
+		Text:           "Body",
+		IdempotencyKey: "redir",
+	}); !errors.Is(err, resend.ErrAPI) {
+		t.Fatalf("expected ErrAPI on 307 redirect, got %v", err)
+	}
+	if redirectHits.Load() != 0 {
+		t.Fatalf("expected 0 redirect hops, got %d", redirectHits.Load())
+	}
+
+	// 3. Configured Timeout caps longer parent deadline on custom HTTPClient.
+	longCtx, cancelLong := context.WithTimeout(context.Background(), time.Hour)
+	defer cancelLong()
+	start := time.Now()
+	_, err := client.SendEmail(longCtx, resend.SendEmailRequest{
+		From:           "from@example.com",
+		To:             []string{"to@example.com"},
+		Subject:        "Stall",
+		Text:           "Body",
+		IdempotencyKey: "stall",
+	})
+	if !errors.Is(err, resend.ErrHTTP) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected ErrHTTP + DeadlineExceeded, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("request exceeded cfg.Timeout=1s bound: took %s", elapsed)
 	}
 }

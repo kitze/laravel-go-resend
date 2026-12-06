@@ -2,6 +2,7 @@ package resend
 
 import (
 	"context"
+	"sync"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -12,6 +13,7 @@ import (
 // POST /webhooks/resend route into a Laravel application.
 type Package struct {
 	configure []func(*Config)
+	mu        sync.RWMutex
 	onEvent   func(ctx context.Context, ev *ParsedWebhookEvent) error
 	cfg       Config
 	client    *Client
@@ -24,8 +26,11 @@ func New(configure ...func(*Config)) *Package {
 
 // OnWebhookEvent registers an optional callback invoked for every verified,
 // non-duplicate webhook event alongside Laravel's event.Dispatch.
+// Safe to call before or after Register.
 func (p *Package) OnWebhookEvent(fn func(ctx context.Context, ev *ParsedWebhookEvent) error) *Package {
+	p.mu.Lock()
 	p.onEvent = fn
+	p.mu.Unlock()
 	return p
 }
 
@@ -50,7 +55,15 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	app.Services(client)
 	app.Mailer(cfg.NormalizedMailerName(), client.Transport())
 	app.Bare(func(route *routing.Router, _ *config.Config) {
-		route.Post(webhookPath, WebhookHandler(cfg, p.onEvent)).Name("resend.webhook")
+		route.Post(webhookPath, WebhookHandler(cfg, func(ctx context.Context, ev *ParsedWebhookEvent) error {
+			p.mu.RLock()
+			fn := p.onEvent
+			p.mu.RUnlock()
+			if fn != nil {
+				return fn(ctx, ev)
+			}
+			return nil
+		})).Name("resend.webhook")
 	})
 
 	return nil

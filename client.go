@@ -31,14 +31,22 @@ type Client struct {
 
 // NewClient constructs a Resend Client from cfg.
 func NewClient(cfg Config) *Client {
-	hc := cfg.HTTPClient
-	if hc == nil {
+	var hc *http.Client
+	if cfg.HTTPClient == nil {
 		hc = &http.Client{
 			Timeout: cfg.EffectiveTimeout(),
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		}
+	} else {
+		copied := *cfg.HTTPClient
+		if copied.CheckRedirect == nil {
+			copied.CheckRedirect = func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			}
+		}
+		hc = &copied
 	}
 	return &Client{
 		cfg:        cfg,
@@ -54,6 +62,10 @@ func (c *Client) Transport() *Transport { return NewTransport(c) }
 
 // Send implements mailkit.Mailer using Resend POST /emails.
 func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendResult, error) {
+	if err := mailkit.ValidateMessage(msg); err != nil {
+		return mailkit.SendResult{}, err
+	}
+
 	req := SendEmailRequest{
 		From:           msg.From.String(),
 		To:             formatMailkitAddresses(msg.To),
@@ -63,7 +75,7 @@ func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendRes
 		Subject:        msg.Subject,
 		HTML:           msg.HTML,
 		Text:           msg.Text,
-		Headers:        maps.Clone(msg.Headers),
+		Headers:        sanitizeCustomHeaders(msg.Headers),
 		IdempotencyKey: strings.TrimSpace(msg.IdempotencyKey),
 	}
 	for _, k := range slices.Sorted(maps.Keys(msg.Tags)) {
@@ -74,9 +86,14 @@ func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendRes
 			Filename:    att.Filename,
 			ContentType: att.EffectiveContentType(),
 			ContentID:   att.ContentID,
-			Path:        att.Path,
+			Path:        strings.TrimSpace(att.Path),
 		}
-		if entry.Path == "" {
+		if entry.Path != "" {
+			parsed, err := url.Parse(entry.Path)
+			if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Hostname() == "" || parsed.User != nil {
+				return mailkit.SendResult{}, fmt.Errorf("%w: attachment %q path must be an https:// URL without embedded credentials", ErrInvalidRequest, att.Filename)
+			}
+		} else {
 			entry.Content = base64.StdEncoding.EncodeToString(att.Data)
 		}
 		req.Attachments = append(req.Attachments, entry)
@@ -91,6 +108,24 @@ func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendRes
 		Provider: "resend",
 		SentAt:   time.Now().UTC(),
 	}, nil
+}
+
+func sanitizeCustomHeaders(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := maps.Clone(in)
+	for name := range out {
+		switch strings.ToLower(name) {
+		case "bcc", "cc", "content-transfer-encoding", "content-type", "date",
+			"from", "message-id", "mime-version", "reply-to", "sender", "subject", "to":
+			delete(out, name)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // SendEmail sends a single transactional or scheduled email (POST /emails).
@@ -205,16 +240,12 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload any, i
 		bodyReader = bytes.NewReader(raw)
 	}
 
-	reqCtx := ctx
-	var cancel context.CancelFunc
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		reqCtx, cancel = context.WithTimeout(ctx, c.cfg.EffectiveTimeout())
-		defer cancel()
-	}
+	reqCtx, cancel := context.WithTimeout(ctx, c.cfg.EffectiveTimeout())
+	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, method, base+path, bodyReader)
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: %v", ErrHTTP, err)
+		return 0, nil, fmt.Errorf("%w: %w", ErrHTTP, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Accept", "application/json")
@@ -227,13 +258,17 @@ func (c *Client) doJSON(ctx context.Context, method, path string, payload any, i
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: %v", ErrHTTP, err)
+		return 0, nil, fmt.Errorf("%w: %w", ErrHTTP, err)
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	const maxResponseBody = 4 << 20
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBody+1))
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: read response: %v", ErrHTTP, err)
+		return 0, nil, fmt.Errorf("%w: read response: %w", ErrHTTP, err)
+	}
+	if len(respBody) > maxResponseBody {
+		return 0, nil, fmt.Errorf("%w: response body exceeds %d bytes", ErrHTTP, maxResponseBody)
 	}
 	return resp.StatusCode, respBody, nil
 }
