@@ -62,6 +62,7 @@ func (c *Client) Transport() *Transport { return NewTransport(c) }
 
 // Send implements mailkit.Mailer using Resend POST /emails.
 func (c *Client) Send(ctx context.Context, msg mailkit.Message) (mailkit.SendResult, error) {
+	msg.From = mailkit.ResolveFrom(msg.From, c.cfg.FromAddress, c.cfg.FromName)
 	if err := mailkit.ValidateMessage(msg); err != nil {
 		return mailkit.SendResult{}, err
 	}
@@ -129,7 +130,9 @@ func sanitizeCustomHeaders(in map[string]string) map[string]string {
 }
 
 // SendEmail sends a single transactional or scheduled email (POST /emails).
+// If req.From is empty, Config.DefaultFromString() is applied when configured.
 func (c *Client) SendEmail(ctx context.Context, req SendEmailRequest) (SendEmailResponse, error) {
+	req.From = c.resolveFromString(req.From)
 	if err := validateEmailRequest(req); err != nil {
 		return SendEmailResponse{}, err
 	}
@@ -141,20 +144,31 @@ func (c *Client) SendEmail(ctx context.Context, req SendEmailRequest) (SendEmail
 }
 
 // SendBatch sends 1..=100 emails in a single batch (POST /emails/batch).
+// Any email with an empty From inherits Config.DefaultFromString() when configured.
 func (c *Client) SendBatch(ctx context.Context, emails []SendEmailRequest, idempotencyKey string) (BatchSendResponse, error) {
 	if len(emails) == 0 || len(emails) > MaxBatchEmails {
 		return BatchSendResponse{}, fmt.Errorf("%w: batch size must be between 1 and %d emails", ErrInvalidRequest, MaxBatchEmails)
 	}
-	for i, item := range emails {
-		if err := validateEmailRequest(item); err != nil {
+	normalized := slices.Clone(emails)
+	for i := range normalized {
+		normalized[i].From = c.resolveFromString(normalized[i].From)
+		if err := validateEmailRequest(normalized[i]); err != nil {
 			return BatchSendResponse{}, fmt.Errorf("email[%d]: %w", i, err)
 		}
 	}
-	status, body, err := c.doJSON(ctx, http.MethodPost, "/emails/batch", emails, idempotencyKey)
+	status, body, err := c.doJSON(ctx, http.MethodPost, "/emails/batch", normalized, idempotencyKey)
 	if err != nil {
 		return BatchSendResponse{}, err
 	}
 	return parseJSONResponse[BatchSendResponse](status, body)
+}
+
+func (c *Client) resolveFromString(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return c.cfg.DefaultFromString()
+	}
+	return mailkit.FormatFrom(trimmed, "")
 }
 
 // GetEmail fetches delivery status and metadata for an email (GET /emails/{id}).
@@ -410,8 +424,13 @@ func (t *Transport) Send(ctx context.Context, email *mail.Email) error {
 		return fmt.Errorf("%w: nil email", ErrInvalidRequest)
 	}
 
+	resolvedFrom := mailkit.ResolveFrom(
+		mailkit.Address{Name: email.From.Name, Email: email.From.Email},
+		t.client.cfg.FromAddress,
+		t.client.cfg.FromName,
+	)
 	req := SendEmailRequest{
-		From:           email.From.String(),
+		From:           resolvedFrom.String(),
 		To:             formatLaravelAddresses(email.To),
 		CC:             formatLaravelAddresses(email.CC),
 		BCC:            formatLaravelAddresses(email.BCC),

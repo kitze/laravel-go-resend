@@ -3,7 +3,7 @@ module github.com/kitze/laravel-go-resend
 go 1.27
 
 require (
-	github.com/kitze/laravel-go-mail-kit v0.1.1
+	github.com/kitze/laravel-go-mail-kit v0.2.0
 	go.laravel.com v0.2.0
 )
 

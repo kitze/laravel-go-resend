@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	mailkit "github.com/kitze/laravel-go-mail-kit"
 	"go.laravel.com/config"
 )
 
@@ -43,6 +44,13 @@ type Config struct {
 	Timeout time.Duration
 	// MailerName is the mailer name registered with Laravel (default "resend").
 	MailerName string
+	// FromAddress is the default sender address (bare email or RFC 5322
+	// "Display Name <email@domain>"). Loaded from RESEND_FROM_ADDRESS,
+	// RESEND_FROM, RESEND_FROM_EMAIL, EMAIL_FROM, or MAIL_FROM_ADDRESS.
+	FromAddress string
+	// FromName is the default sender display name (RESEND_FROM_NAME or
+	// MAIL_FROM_NAME), applied when FromAddress does not already embed a name.
+	FromName string
 
 	// WebhooksEnabled enables POST <WebhookPath>. False by default (fail-closed 404).
 	WebhooksEnabled bool
@@ -83,6 +91,8 @@ func ConfigFromEnv(env *config.Env) Config {
 	cfg.AllowInsecureAPIURL = env.Bool("RESEND_ALLOW_INSECURE_API_URL", false)
 	cfg.Timeout = time.Duration(env.Int("RESEND_TIMEOUT_SECS", int(DefaultTimeout/time.Second))) * time.Second
 	cfg.MailerName = env.String("RESEND_MAILER_NAME", DefaultMailerName)
+	cfg.FromAddress = firstEnvString(env, "RESEND_FROM_ADDRESS", "RESEND_FROM", "RESEND_FROM_EMAIL", "EMAIL_FROM", "MAIL_FROM_ADDRESS")
+	cfg.FromName = firstEnvString(env, "RESEND_FROM_NAME", "MAIL_FROM_NAME")
 
 	cfg.WebhooksEnabled = env.Bool("RESEND_WEBHOOKS_ENABLED", false)
 	cfg.WebhookSecret = env.String("RESEND_WEBHOOK_SECRET", "")
@@ -90,6 +100,37 @@ func ConfigFromEnv(env *config.Env) Config {
 	cfg.WebhookTolerance = time.Duration(env.Int("RESEND_WEBHOOK_TOLERANCE_SECONDS", int(DefaultWebhookTolerance/time.Second))) * time.Second
 	cfg.WebhookDedupTTL = time.Duration(env.Int("RESEND_WEBHOOK_DEDUP_TTL_SECONDS", int(DefaultWebhookDedupTTL/time.Second))) * time.Second
 	return cfg
+}
+
+func firstEnvString(env *config.Env, keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(env.String(k, "")); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// NormalizeFrom normalizes a sender address (bare email or "Display Name <email>")
+// and optional fallback display name into a mailkit.Address.
+func NormalizeFrom(address, name string) mailkit.Address {
+	return mailkit.NormalizeFrom(address, name)
+}
+
+// FormatFrom normalizes address and name and returns the RFC 5322 sender header string,
+// or "" when no email address is present.
+func FormatFrom(address, name string) string {
+	return mailkit.FormatFrom(address, name)
+}
+
+// DefaultFrom resolves FromAddress and FromName via mailkit.NormalizeFrom.
+func (c Config) DefaultFrom() mailkit.Address {
+	return mailkit.NormalizeFrom(c.FromAddress, c.FromName)
+}
+
+// DefaultFromString returns the RFC 5322 formatted default sender string, or "" if unset.
+func (c Config) DefaultFromString() string {
+	return mailkit.FormatFrom(c.FromAddress, c.FromName)
 }
 
 // String returns a redacted debug summary hiding APIKey and WebhookSecret.
@@ -102,9 +143,9 @@ func (c Config) String() string {
 	if strings.TrimSpace(c.WebhookSecret) != "" {
 		whSecret = "[REDACTED]"
 	}
-	return fmt.Sprintf("Config{APIKey:%q, APIBaseURL:%q, AllowInsecureAPIURL:%t, Timeout:%s, MailerName:%q, WebhooksEnabled:%t, WebhookSecret:%q, WebhookPath:%q, WebhookTolerance:%s, WebhookDedupTTL:%s}",
+	return fmt.Sprintf("Config{APIKey:%q, APIBaseURL:%q, AllowInsecureAPIURL:%t, Timeout:%s, MailerName:%q, FromAddress:%q, FromName:%q, WebhooksEnabled:%t, WebhookSecret:%q, WebhookPath:%q, WebhookTolerance:%s, WebhookDedupTTL:%s}",
 		apiKey, sanitizeURLForDebug(c.APIBaseURL), c.AllowInsecureAPIURL, c.Timeout, c.MailerName,
-		c.WebhooksEnabled, whSecret, c.WebhookPath, c.WebhookTolerance, c.WebhookDedupTTL)
+		c.FromAddress, c.FromName, c.WebhooksEnabled, whSecret, c.WebhookPath, c.WebhookTolerance, c.WebhookDedupTTL)
 }
 
 // GoString implements fmt.GoStringer with secrets redacted.
@@ -123,6 +164,8 @@ func (c Config) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("api_key", apiKey),
 		slog.String("api_base_url", sanitizeURLForDebug(c.APIBaseURL)),
+		slog.String("from_address", c.FromAddress),
+		slog.String("from_name", c.FromName),
 		slog.Bool("webhooks_enabled", c.WebhooksEnabled),
 		slog.String("webhook_secret", whSecret),
 		slog.String("webhook_path", c.WebhookPath),

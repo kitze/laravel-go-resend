@@ -218,6 +218,7 @@ go get github.com/kitze/laravel-go-resend
 ## Key Features
 
 - Resend REST API client supporting single sends, batch sends (`/emails/batch`), attachments, and tags.
+- `FromAddress`/`FromName` config defaults (`RESEND_FROM_ADDRESS`, `RESEND_FROM`, `RESEND_FROM_EMAIL`, `EMAIL_FROM`, `MAIL_FROM_ADDRESS`, `RESEND_FROM_NAME`, `MAIL_FROM_NAME`) and `"Display Name <email>"` normalization across single, batch, `mailkit.Mailer`, and `mail.Transport` sends (v0.2.0).
 - Verified Svix / Standard Webhooks HMAC-SHA256 webhook handler with replay protection and deduplication.
 - Typed webhook event payloads (`EmailSentEvent`, `EmailDeliveredEvent`, `EmailBouncedEvent`, `EmailComplainedEvent`, `EmailOpenedEvent`, `EmailClickedEvent`).
 - Drop-in `go.laravel.com/mail` `Transport` and `laravel-go-mail-kit` `Mailer` adapter.
@@ -237,13 +238,16 @@ import (
 func Options() laravel.Options {
 	return laravel.Options{
 		Packages: []laravel.Package{
-			resend.New(),
+			resend.New(func(cfg *resend.Config) {
+				cfg.FromAddress = "hello@example.com"
+				cfg.FromName = "My App"
+			}),
 		},
 	}
 }
 
 // Retrieve inside any handler:
-// client := resend.From(r)
+// client := resend.From(r.Context())
 ```
 
 ## Verification
