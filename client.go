@@ -140,7 +140,18 @@ func (c *Client) SendEmail(ctx context.Context, req SendEmailRequest) (SendEmail
 	if err != nil {
 		return SendEmailResponse{}, err
 	}
-	return parseJSONResponse[SendEmailResponse](status, body)
+	result, err := parseJSONResponse[SendEmailResponse](status, body)
+	if err != nil {
+		return SendEmailResponse{}, err
+	}
+	if strings.TrimSpace(result.ID) == "" {
+		return SendEmailResponse{}, &APIError{
+			HTTPStatus: status,
+			Name:       "unexpected_response",
+			Message:    "Resend response is missing an email ID",
+		}
+	}
+	return result, nil
 }
 
 // SendBatch sends 1..=100 emails in a single batch (POST /emails/batch).
@@ -151,6 +162,9 @@ func (c *Client) SendBatch(ctx context.Context, emails []SendEmailRequest, idemp
 	}
 	normalized := slices.Clone(emails)
 	for i := range normalized {
+		if strings.TrimSpace(normalized[i].IdempotencyKey) != "" {
+			return BatchSendResponse{}, fmt.Errorf("%w: email[%d]: use the batch-level idempotency key", ErrInvalidRequest, i)
+		}
 		normalized[i].From = c.resolveFromString(normalized[i].From)
 		if err := validateEmailRequest(normalized[i]); err != nil {
 			return BatchSendResponse{}, fmt.Errorf("email[%d]: %w", i, err)
@@ -160,7 +174,27 @@ func (c *Client) SendBatch(ctx context.Context, emails []SendEmailRequest, idemp
 	if err != nil {
 		return BatchSendResponse{}, err
 	}
-	return parseJSONResponse[BatchSendResponse](status, body)
+	result, err := parseJSONResponse[BatchSendResponse](status, body)
+	if err != nil {
+		return BatchSendResponse{}, err
+	}
+	if len(result.Data) != len(normalized) {
+		return BatchSendResponse{}, &APIError{
+			HTTPStatus: status,
+			Name:       "unexpected_response",
+			Message:    fmt.Sprintf("Resend batch result count (%d) does not match request (%d)", len(result.Data), len(normalized)),
+		}
+	}
+	for i, item := range result.Data {
+		if strings.TrimSpace(item.ID) == "" {
+			return BatchSendResponse{}, &APIError{
+				HTTPStatus: status,
+				Name:       "unexpected_response",
+				Message:    fmt.Sprintf("Missing email ID at batch index %d", i),
+			}
+		}
+	}
+	return result, nil
 }
 
 func (c *Client) resolveFromString(raw string) string {
@@ -181,7 +215,18 @@ func (c *Client) GetEmail(ctx context.Context, emailID string) (EmailDetail, err
 	if err != nil {
 		return EmailDetail{}, err
 	}
-	return parseJSONResponse[EmailDetail](status, body)
+	result, err := parseJSONResponse[EmailDetail](status, body)
+	if err != nil {
+		return EmailDetail{}, err
+	}
+	if strings.TrimSpace(result.ID) == "" {
+		return EmailDetail{}, &APIError{
+			HTTPStatus: status,
+			Name:       "unexpected_response",
+			Message:    "Resend response is missing an email ID",
+		}
+	}
+	return result, nil
 }
 
 // CancelEmail cancels a scheduled email (POST /emails/{id}/cancel).
@@ -194,7 +239,18 @@ func (c *Client) CancelEmail(ctx context.Context, emailID string) (SendEmailResp
 	if err != nil {
 		return SendEmailResponse{}, err
 	}
-	return parseJSONResponse[SendEmailResponse](status, body)
+	result, err := parseJSONResponse[SendEmailResponse](status, body)
+	if err != nil {
+		return SendEmailResponse{}, err
+	}
+	if strings.TrimSpace(result.ID) == "" {
+		return SendEmailResponse{}, &APIError{
+			HTTPStatus: status,
+			Name:       "unexpected_response",
+			Message:    "Resend response is missing an email ID",
+		}
+	}
+	return result, nil
 }
 
 // UpsertContact creates or updates a contact in a Resend audience
@@ -211,7 +267,18 @@ func (c *Client) UpsertContact(ctx context.Context, audienceID string, req Upser
 	if err != nil {
 		return Contact{}, err
 	}
-	return parseJSONResponse[Contact](status, body)
+	result, err := parseJSONResponse[Contact](status, body)
+	if err != nil {
+		return Contact{}, err
+	}
+	if strings.TrimSpace(result.ID) == "" {
+		return Contact{}, &APIError{
+			HTTPStatus: status,
+			Name:       "unexpected_response",
+			Message:    "Resend response is missing a contact ID",
+		}
+	}
+	return result, nil
 }
 
 // RemoveContact removes a contact by email or ID from a Resend audience
@@ -299,10 +366,15 @@ func validateEmailRequest(req SendEmailRequest) error {
 			return fmt.Errorf("%w: to recipient must not be empty", ErrInvalidRequest)
 		}
 	}
-	hasHTML := strings.TrimSpace(req.HTML) != ""
-	hasText := strings.TrimSpace(req.Text) != ""
+	for i, att := range req.Attachments {
+		hasContent := strings.TrimSpace(att.Content) != ""
+		hasPath := strings.TrimSpace(att.Path) != ""
+		if hasContent == hasPath {
+			return fmt.Errorf("%w: attachment[%d] requires exactly one of content or path", ErrInvalidRequest, i)
+		}
+	}
 	if req.Template != nil {
-		if hasHTML || hasText {
+		if req.HTML != "" || req.Text != "" {
 			return fmt.Errorf("%w: a Resend template supplies the body, so html/text cannot also be set", ErrInvalidRequest)
 		}
 		if strings.TrimSpace(req.Template.ID) == "" {
@@ -313,7 +385,7 @@ func validateEmailRequest(req SendEmailRequest) error {
 	if strings.TrimSpace(req.Subject) == "" {
 		return fmt.Errorf("%w: subject must not be empty", ErrInvalidRequest)
 	}
-	if !hasHTML && !hasText {
+	if strings.TrimSpace(req.HTML) == "" && strings.TrimSpace(req.Text) == "" {
 		return fmt.Errorf("%w: email must include html or text", ErrInvalidRequest)
 	}
 	return nil

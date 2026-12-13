@@ -7,6 +7,7 @@ import (
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
 	"go.laravel.com/routing"
+	"go.laravel.com/web"
 )
 
 // Package installs Resend's mailer transport, *Client service, and verified
@@ -63,7 +64,7 @@ func (p *Package) Register(app *laravel.Registrar) error {
 				return fn(ctx, ev)
 			}
 			return nil
-		})).Name("resend.webhook")
+		})).Limits(web.Limits{Body: maxWebhookBody + 1}).Name("resend.webhook")
 	})
 
 	return nil

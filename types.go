@@ -32,11 +32,14 @@ func (e *APIError) Unwrap() error { return ErrAPI }
 // StatusCode returns the HTTP status code for Laravel web error rendering.
 func (e *APIError) StatusCode() int { return http.StatusBadGateway }
 
-// Permanent reports whether retrying cannot succeed (4xx except 408, 409, 429).
+// Permanent reports whether retrying cannot succeed (4xx except 408, 429, and
+// transient 409 conflicts; 409 invalid_idempotent_request is permanent).
 func (e *APIError) Permanent() bool {
+	if e.HTTPStatus == http.StatusConflict {
+		return e.Name == "invalid_idempotent_request"
+	}
 	return e.HTTPStatus >= 400 && e.HTTPStatus < 500 &&
 		e.HTTPStatus != http.StatusRequestTimeout &&
-		e.HTTPStatus != http.StatusConflict &&
 		e.HTTPStatus != http.StatusTooManyRequests
 }
 

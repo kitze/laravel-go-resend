@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.laravel.com/cache"
@@ -39,11 +40,15 @@ var (
 	ErrWebhookInvalidTimestamp = &WebhookError{Code: "invalid_timestamp", Message: "Webhook timestamp is invalid or outside the allowed replay window.", Status: http.StatusBadRequest}
 	ErrWebhookInvalidSignature = &WebhookError{Code: "invalid_signature", Message: "Webhook signature verification failed.", Status: http.StatusUnauthorized}
 	ErrWebhookInvalidPayload   = &WebhookError{Code: "invalid_payload", Message: "Webhook body is not valid JSON.", Status: http.StatusBadRequest}
+	ErrWebhookPayloadTooLarge  = &WebhookError{Code: "payload_too_large", Message: "Webhook body exceeds maximum allowed size.", Status: http.StatusRequestEntityTooLarge}
 	ErrWebhookInvalidEventData = &WebhookError{Code: "invalid_event_data", Message: "Webhook payload is missing required fields for this event type.", Status: http.StatusUnprocessableEntity}
 	ErrWebhookInProgress       = &WebhookError{Code: "webhook_in_progress", Message: "Webhook delivery is currently being processed.", Status: http.StatusServiceUnavailable}
 )
 
-const webhookInFlightLockTTL = 60 * time.Second
+const (
+	webhookInFlightLockTTL = 60 * time.Second
+	maxWebhookBody         = 4 << 20
+)
 
 // VerifiedWebhook holds the verified Standard Webhooks / Svix delivery metadata.
 type VerifiedWebhook struct {
@@ -208,12 +213,12 @@ func ParseWebhookEvent(webhookID string, timestamp time.Time, rawBody []byte) (*
 	}
 
 	var dataMap map[string]any
-	if err := json.Unmarshal(envelope.Data, &dataMap); err != nil {
+	if err := json.Unmarshal(envelope.Data, &dataMap); err != nil || dataMap == nil {
 		return nil, ErrWebhookInvalidPayload
 	}
 
 	ts := timestamp.Unix()
-	rawCopy := append(json.RawMessage(nil), envelope.Data...)
+	rawCopy := bytes.Clone(envelope.Data)
 	parsed := &ParsedWebhookEvent{
 		WebhookID: webhookID,
 		Timestamp: timestamp,
@@ -223,7 +228,7 @@ func ParseWebhookEvent(webhookID string, timestamp time.Time, rawBody []byte) (*
 			WebhookTimestamp: ts,
 			EventType:        envelope.Type,
 			Data:             dataMap,
-			Raw:              rawCopy,
+			Raw:              bytes.Clone(rawCopy),
 		},
 	}
 
@@ -240,7 +245,7 @@ func ParseWebhookEvent(webhookID string, timestamp time.Time, rawBody []byte) (*
 			From:             optStr(dataMap, "from"),
 			To:               optStrList(dataMap, "to"),
 			Subject:          optStr(dataMap, "subject"),
-			Raw:              rawCopy,
+			Raw:              bytes.Clone(rawCopy),
 		}
 	case EventTypeEmailDelivered:
 		emailID, ok := reqStr(dataMap, "email_id")
@@ -254,7 +259,7 @@ func ParseWebhookEvent(webhookID string, timestamp time.Time, rawBody []byte) (*
 			From:             optStr(dataMap, "from"),
 			To:               optStrList(dataMap, "to"),
 			Subject:          optStr(dataMap, "subject"),
-			Raw:              rawCopy,
+			Raw:              bytes.Clone(rawCopy),
 		}
 	case EventTypeEmailDeliveryDelayed:
 		emailID, ok := reqStr(dataMap, "email_id")
@@ -266,7 +271,7 @@ func ParseWebhookEvent(webhookID string, timestamp time.Time, rawBody []byte) (*
 			WebhookTimestamp: ts,
 			EmailID:          emailID,
 			To:               optStrList(dataMap, "to"),
-			Raw:              rawCopy,
+			Raw:              bytes.Clone(rawCopy),
 		}
 	case EventTypeEmailBounced:
 		emailID, ok := reqStr(dataMap, "email_id")
@@ -282,7 +287,7 @@ func ParseWebhookEvent(webhookID string, timestamp time.Time, rawBody []byte) (*
 			BounceType:       optStr(bounce, "type"),
 			BounceSubType:    optStr(bounce, "subType"),
 			BounceMessage:    optStr(bounce, "message"),
-			Raw:              rawCopy,
+			Raw:              bytes.Clone(rawCopy),
 		}
 	case EventTypeEmailComplained:
 		emailID, ok := reqStr(dataMap, "email_id")
@@ -294,7 +299,7 @@ func ParseWebhookEvent(webhookID string, timestamp time.Time, rawBody []byte) (*
 			WebhookTimestamp: ts,
 			EmailID:          emailID,
 			To:               optStrList(dataMap, "to"),
-			Raw:              rawCopy,
+			Raw:              bytes.Clone(rawCopy),
 		}
 	case EventTypeEmailOpened:
 		emailID, ok := reqStr(dataMap, "email_id")
@@ -306,7 +311,7 @@ func ParseWebhookEvent(webhookID string, timestamp time.Time, rawBody []byte) (*
 			WebhookTimestamp: ts,
 			EmailID:          emailID,
 			To:               optStrList(dataMap, "to"),
-			Raw:              rawCopy,
+			Raw:              bytes.Clone(rawCopy),
 		}
 	case EventTypeEmailClicked:
 		emailID, ok := reqStr(dataMap, "email_id")
@@ -322,7 +327,7 @@ func ParseWebhookEvent(webhookID string, timestamp time.Time, rawBody []byte) (*
 			ClickLink:        optStr(click, "link"),
 			IPAddress:        optStr(click, "ipAddress"),
 			UserAgent:        optStr(click, "userAgent"),
-			Raw:              rawCopy,
+			Raw:              bytes.Clone(rawCopy),
 		}
 	}
 
@@ -389,9 +394,15 @@ func WebhookHandler(cfg Config, onEvent func(ctx context.Context, ev *ParsedWebh
 		if r.Body == nil || r.Body == http.NoBody {
 			return web.Fail(ErrWebhookInvalidPayload)
 		}
-		rawBody, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxWebhookBody+1))
 		if err != nil {
+			if web.StatusOf(err) == http.StatusRequestEntityTooLarge {
+				return web.Fail(ErrWebhookPayloadTooLarge)
+			}
 			return web.Fail(ErrWebhookInvalidPayload)
+		}
+		if len(rawBody) > maxWebhookBody {
+			return web.Fail(ErrWebhookPayloadTooLarge)
 		}
 		r.Body = io.NopCloser(bytes.NewReader(rawBody))
 
@@ -407,6 +418,7 @@ func WebhookHandler(cfg Config, onEvent func(ctx context.Context, ev *ParsedWebh
 			return web.Fail(err)
 		}
 
+		dedupTTL := cfg.EffectiveDedupTTL()
 		doneKey := "resend:webhook:" + verified.ID
 		if done, ok, err := cache.Get[bool](r, doneKey); err != nil {
 			return web.Fail(err)
@@ -417,8 +429,9 @@ func WebhookHandler(cfg Config, onEvent func(ctx context.Context, ev *ParsedWebh
 			})
 		}
 
+		lockTTL := cfg.EffectiveWebhookLockTTL()
 		lockKey := "resend:webhook:lock:" + verified.ID
-		lock := cache.Lock(lockKey, webhookInFlightLockTTL)
+		lock := cache.Lock(lockKey, lockTTL)
 		acquired, err := lock.Acquire(r)
 		if err != nil {
 			return web.Fail(err)
@@ -433,7 +446,36 @@ func WebhookHandler(cfg Config, onEvent func(ctx context.Context, ev *ParsedWebh
 			}
 			return web.Fail(ErrWebhookInProgress)
 		}
+
+		workCtx, cancelWork := context.WithCancel(r)
+		var leaseLost atomic.Bool
+		stopRenew := make(chan struct{})
+		renewDone := make(chan struct{})
+		renewInterval := max(lockTTL/3, 10*time.Millisecond)
+		go func() {
+			defer close(renewDone)
+			ticker := time.NewTicker(renewInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopRenew:
+					return
+				case <-ticker.C:
+					renewCtx, cancelRenew := context.WithTimeout(context.WithoutCancel(r), max(lockTTL/2, 50*time.Millisecond))
+					refreshed, refreshErr := lock.Refresh(renewCtx)
+					cancelRenew()
+					if refreshErr == nil && !refreshed {
+						leaseLost.Store(true)
+						cancelWork()
+						return
+					}
+				}
+			}
+		}()
 		defer func() {
+			close(stopRenew)
+			<-renewDone
+			cancelWork()
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(r), 5*time.Second)
 			defer cancel()
 			_, _ = lock.Release(cleanupCtx)
@@ -449,17 +491,46 @@ func WebhookHandler(cfg Config, onEvent func(ctx context.Context, ev *ParsedWebh
 			})
 		}
 
+		runStage := func(stage string, fn func() error) error {
+			if leaseLost.Load() {
+				return ErrWebhookInProgress
+			}
+			stageKey := doneKey + ":stage:" + stage
+			if completed, ok, err := cache.Get[bool](r, stageKey); err != nil {
+				return err
+			} else if ok && completed {
+				return nil
+			}
+			if err := fn(); err != nil {
+				return err
+			}
+			if leaseLost.Load() {
+				return ErrWebhookInProgress
+			}
+			saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(r), 5*time.Second)
+			defer cancelSave()
+			return cache.Put(saveCtx, stageKey, true, dedupTTL)
+		}
+
 		dispatchErr := func() error {
-			if err := event.Dispatch(r, parsed.Received); err != nil {
+			if err := runStage("received", func() error {
+				receivedEv := parsed.Received
+				receivedEv.Raw = bytes.Clone(parsed.Received.Raw)
+				return event.Dispatch(workCtx, receivedEv)
+			}); err != nil {
 				return err
 			}
 			if parsed.Typed != nil {
-				if err := event.Dispatch(r, parsed.Typed); err != nil {
+				if err := runStage("typed", func() error {
+					return event.Dispatch(workCtx, parsed.Typed)
+				}); err != nil {
 					return err
 				}
 			}
 			if onEvent != nil {
-				if err := onEvent(r, parsed); err != nil {
+				if err := runStage("callback", func() error {
+					return onEvent(workCtx, parsed)
+				}); err != nil {
 					return err
 				}
 			}
@@ -469,10 +540,13 @@ func WebhookHandler(cfg Config, onEvent func(ctx context.Context, ev *ParsedWebh
 		if dispatchErr != nil {
 			return web.Fail(dispatchErr)
 		}
+		if leaseLost.Load() {
+			return web.Fail(ErrWebhookInProgress)
+		}
 
 		saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(r), 5*time.Second)
 		defer cancelSave()
-		if err := cache.Put(saveCtx, doneKey, true, cfg.EffectiveDedupTTL()); err != nil {
+		if err := cache.Put(saveCtx, doneKey, true, dedupTTL); err != nil {
 			return web.Fail(err)
 		}
 

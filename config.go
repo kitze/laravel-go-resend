@@ -62,6 +62,10 @@ type Config struct {
 	WebhookTolerance time.Duration
 	// WebhookDedupTTL is the cache deduplication TTL for webhook IDs (default 24h).
 	WebhookDedupTTL time.Duration
+	// WebhookLockTTL is the in-flight processing lease duration for webhook
+	// deliveries (default 60s). Active deliveries automatically renew the lease
+	// while listeners execute.
+	WebhookLockTTL time.Duration
 
 	// HTTPClient optionally overrides the HTTP client used for API calls.
 	HTTPClient *http.Client
@@ -200,7 +204,7 @@ func (c Config) ValidateAPIBaseURL() (string, error) {
 	if parsed.User != nil {
 		return "", fmt.Errorf("%w: RESEND_API_BASE_URL must not contain embedded credentials", ErrInvalidConfig)
 	}
-	if parsed.RawQuery != "" || parsed.Fragment != "" {
+	if parsed.ForceQuery || parsed.RawQuery != "" || parsed.Fragment != "" {
 		return "", fmt.Errorf("%w: RESEND_API_BASE_URL must not contain query or fragment", ErrInvalidConfig)
 	}
 	host := parsed.Hostname()
@@ -266,6 +270,14 @@ func (c Config) EffectiveDedupTTL() time.Duration {
 		return minTTL
 	}
 	return ttl
+}
+
+// EffectiveWebhookLockTTL returns the in-flight webhook lock lease TTL (default 60s).
+func (c Config) EffectiveWebhookLockTTL() time.Duration {
+	if c.WebhookLockTTL <= 0 {
+		return webhookInFlightLockTTL
+	}
+	return c.WebhookLockTTL
 }
 
 // NormalizedWebhookPath validates and normalizes WebhookPath (default "/webhooks/resend").

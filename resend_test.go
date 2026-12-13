@@ -504,16 +504,27 @@ func TestWebhookInFlight503CanceledCleanupDedupFloorAndLateOnWebhookEvent(t *tes
 
 	payload := []byte(`{"type":"email.delivered","data":{"email_id":"em_if_1","to":["a@example.com"]}}`)
 
-	// Start request A with a cancelable context.
+	// Start request A with a cancelable context (construct request on test goroutine).
 	ctxA, cancelA := context.WithCancel(context.Background())
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	defer cancelA()
+
+	reqA := makeReq(ctxA, "wh_inflight_1", payload)
 	recA := httptest.NewRecorder()
 	doneA := make(chan struct{})
 	go func() {
 		defer close(doneA)
-		app.ServeHTTP(recA, makeReq(ctxA, "wh_inflight_1", payload))
+		app.ServeHTTP(recA, reqA)
 	}()
 
-	<-started
+	select {
+	case <-started:
+	case <-doneA:
+		t.Fatalf("request A returned before callback: status=%d body=%s", recA.Code, recA.Body.String())
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for callback to start")
+	}
 
 	// Concurrent delivery B while A is in-flight must get retryable 503 (NOT 200 duplicate).
 	recB := httptest.NewRecorder()
@@ -524,8 +535,12 @@ func TestWebhookInFlight503CanceledCleanupDedupFloorAndLateOnWebhookEvent(t *tes
 
 	// Cancel request A so its context is canceled during cleanup, then release it.
 	cancelA()
-	close(release)
-	<-doneA
+	unblock()
+	select {
+	case <-doneA:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for request A to finish")
+	}
 
 	// Subsequent retry C must succeed (200, not duplicate) and invoke late-registered OnWebhookEvent.
 	recC := httptest.NewRecorder()
