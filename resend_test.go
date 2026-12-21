@@ -482,7 +482,13 @@ func TestWebhookInFlight503CanceledCleanupDedupFloorAndLateOnWebhookEvent(t *tes
 		if ev.WebhookID == "wh_inflight_1" && cancelFirst.CompareAndSwap(true, false) {
 			close(started)
 			<-release
-			return ctx.Err()
+			// go.laravel.com v0.4.0 propagates HTTP/1 request cancellation asynchronously via context.AfterFunc.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+				return errors.New("request context cancellation did not propagate")
+			}
 		}
 		callbackHits.Add(1)
 		return nil
